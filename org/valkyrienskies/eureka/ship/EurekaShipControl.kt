@@ -1,0 +1,483 @@
+package org.valkyrienskies.eureka.ship
+
+import com.fasterxml.jackson.annotation.JsonAutoDetect
+import com.fasterxml.jackson.annotation.JsonIgnore
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.annotation.JsonProperty
+import net.minecraft.core.Direction
+import net.minecraft.network.chat.Component
+import net.minecraft.world.entity.player.Player
+import org.joml.*
+import org.valkyrienskies.core.api.attachment.getAttachment
+import org.valkyrienskies.core.api.attachment.getOrPutAttachment
+import org.valkyrienskies.core.api.attachment.removeAttachment
+import org.valkyrienskies.core.api.ships.LoadedServerShip
+import org.valkyrienskies.core.api.ships.PhysShip
+import org.valkyrienskies.core.api.ships.ServerShip
+import org.valkyrienskies.core.api.ships.ServerTickListener
+import org.valkyrienskies.core.api.ships.ShipPhysicsListener
+import org.valkyrienskies.core.api.world.PhysLevel
+import org.valkyrienskies.eureka.EurekaConfig
+import org.valkyrienskies.mod.api.SeatedControllingPlayer
+import kotlin.math.*
+
+@JsonAutoDetect(
+    fieldVisibility = JsonAutoDetect.Visibility.ANY,
+    getterVisibility = JsonAutoDetect.Visibility.NONE,
+    isGetterVisibility = JsonAutoDetect.Visibility.NONE,
+    setterVisibility = JsonAutoDetect.Visibility.NONE
+)
+@JsonIgnoreProperties(ignoreUnknown = true)
+class EurekaShipControl : ShipPhysicsListener, ServerTickListener {
+
+    @JsonIgnore
+    internal var ship: LoadedServerShip? = null
+
+    private var extraForceLinear = 0.0
+    private var extraForceAngular = 0.0
+
+    var aligning = false
+    var disassembling = false // Disassembling also affects position
+    private var physConsumption = 0f
+    private val anchored get() = anchorsActive > 0
+
+    private var angleUntilAligned = 0.0
+    private var positionUntilAligned = Vector3d()
+    val canDisassemble
+        get() = ship != null &&
+            disassembling &&
+            abs(angleUntilAligned) < DISASSEMBLE_THRESHOLD &&
+            positionUntilAligned.distanceSquared(this.ship!!.transform.positionInWorld) < 4.0
+    var consumed = 0f
+        private set
+
+    private var wasCruisePressed = false
+    @JsonProperty("cruise")
+    var isCruising = false
+    private var controlData: ControlData? = null
+
+    @JsonIgnore
+    var seatedPlayer: Player? = null
+
+    /**
+     * Facing of the wheel block the current driver used. The ship's course is taken from this, not
+     * from where the player happens to be looking: turning the camera must not change the course.
+     */
+    @JsonIgnore
+    var helmFacing: Direction? = null
+
+    // Diagnostic (dbg2): throttle for the control-chain census.
+    @JsonIgnore
+    private var vsLogMs = 0L
+    private var vsFwdLogMs = 0L
+
+    @JsonIgnore
+    var oldSpeed = 0.0
+
+    private data class ControlData(
+        val seatInDirection: Direction,
+        var forwardImpulse: Float = 0.0f,
+        var leftImpulse: Float = 0.0f,
+        var upImpulse: Float = 0.0f,
+        var sprintOn: Boolean = false,
+        // PORT(1.21.4): camera yaw of the driver, NaN until the first packet carries it.
+        val seatYaw: Float = Float.NaN,
+        // PORT(1.21.4): facing of the wheel block this driver sat down at. The course follows the
+        // helm, not the camera: the wheel is the thing the player actually steered.
+        val helmFacing: Direction? = null
+    ) {
+        companion object {
+            fun create(player: SeatedControllingPlayer, helmFacing: Direction?): ControlData {
+                return ControlData(
+                    player.seatInDirection,
+                    player.forwardImpulse,
+                    player.leftImpulse,
+                    player.upImpulse,
+                    player.sprintOn,
+                    player.seatYaw,
+                    helmFacing
+                )
+            }
+        }
+    }
+
+    override fun physTick(physShip: PhysShip, physLevel: PhysLevel) {
+        if (helms < 1) {
+            // Enable fluid drag if all the helms have been destroyed
+            physShip.doFluidDrag = true
+            return
+        }
+        // Disable fluid drag when helms are present, because it makes ships hard to drive
+        physShip.doFluidDrag = EurekaConfig.SERVER.doFluidDrag
+
+        val ship = ship ?: return
+        val mass = physShip.mass
+        val moiTensor = physShip.momentOfInertia
+        val omega: Vector3dc = physShip.omega
+        val vel: Vector3dc = physShip.velocity
+        var balloonForceProvided = balloons * forcePerBalloon
+
+        if (EurekaConfig.SERVER.maxBalloonsPerEngine > 0) {
+            balloonForceProvided *= min(
+                1.0,
+                ( extraForceLinear * EurekaConfig.SERVER.maxBalloonsPerEngine ) / ( EurekaConfig.SERVER.enginePowerLinear * balloons )
+            )
+        }
+
+        val buoyantFactorPerFloater = min(
+            EurekaConfig.SERVER.floaterBuoyantFactorPerKg / 15.0 / mass,
+            EurekaConfig.SERVER.maxFloaterBuoyantFactor
+        )
+
+        physShip.buoyantFactor = 1.0 + floaters * buoyantFactorPerFloater
+
+        // region Aligning
+
+        val invRotation = physShip.transform.shipToWorldRotation.invert(Quaterniond())
+        val invRotationAxisAngle = AxisAngle4d(invRotation)
+        // Floor makes a number 0 to 3, which corresponds to direction
+        val alignTarget = floor((invRotationAxisAngle.angle / (PI * 0.5)) + 4.5).toInt() % 4
+        angleUntilAligned = (alignTarget.toDouble() * (0.5 * PI)) - invRotationAxisAngle.angle
+        if (disassembling) {
+            val pos = ship.transform.positionInWorld
+            positionUntilAligned = pos.floor(Vector3d())
+            val direction = pos.sub(positionUntilAligned, Vector3d())
+            physShip.applyInvariantForce(direction)
+        }
+        if ((aligning) && abs(angleUntilAligned) > ALIGN_THRESHOLD) {
+            if (angleUntilAligned < 0.3 && angleUntilAligned > 0.0) angleUntilAligned = 0.3
+            if (angleUntilAligned > -0.3 && angleUntilAligned < 0.0) angleUntilAligned = -0.3
+
+            val idealOmega = Vector3d(invRotationAxisAngle.x, invRotationAxisAngle.y, invRotationAxisAngle.z)
+                .mul(-angleUntilAligned)
+                .mul(EurekaConfig.SERVER.stabilizationSpeed)
+
+            val idealTorque = moiTensor.transform(idealOmega)
+
+            physShip.applyInvariantTorque(idealTorque)
+        }
+        // endregion
+
+        val controllingPlayer = ship.getAttachment(SeatedControllingPlayer::class.java)
+        val validPlayer = controllingPlayer != null && !anchored
+
+
+        if (anchored) {
+            if (isCruising) {
+                isCruising = false
+                showCruiseStatus()
+            }
+
+            physShip.isStatic = true
+            return
+        }
+
+        stabilize(
+            physShip,
+            omega,
+            vel,
+            physShip,
+            !validPlayer && !aligning,
+            !validPlayer
+        )
+
+        var idealUpwardVel = Vector3d(0.0, 0.0, 0.0)
+
+
+        if (validPlayer) {
+            val player = controllingPlayer!!
+
+            val currentControlData = getControlData(player)
+
+            if (!isCruising) {
+                // only take the latest control data if the player is not cruising
+                controlData = currentControlData
+            }
+
+            wasCruisePressed = player.cruise
+        } else {
+            if (!isCruising) {
+                // If the player isn't controlling the ship, and not cruising, reset the control data
+                controlData = null
+                oldSpeed = 0.0
+            }
+        }
+
+        controlData?.let { control ->
+            applyPlayerControl(control, physShip)
+            idealUpwardVel = getPlayerUpwardVel(control, mass)
+        }
+
+        // Diagnostic (dbg2): 2s census of the control chain.
+        if (System.currentTimeMillis() - vsLogMs > 2000L) {
+            vsLogMs = System.currentTimeMillis()
+            LOG.debug(
+                "[Eureka control] ship={} helms={} anchored={} validPlayer={} control={} seated={} cruise={}",
+                ship.id, helms, anchored, validPlayer,
+                controlData?.let { "f=${it.forwardImpulse},l=${it.leftImpulse},u=${it.upImpulse}" } ?: "null",
+                seatedPlayer?.name?.string, isCruising
+            )
+        }
+
+        // region Elevation
+        val idealUpwardForce = (idealUpwardVel.y() - vel.y() - (GRAVITY / EurekaConfig.SERVER.elevationSnappiness)) *
+                mass * EurekaConfig.SERVER.elevationSnappiness
+
+        physShip.applyInvariantForce(Vector3d(0.0,
+            min(balloonForceProvided, max(idealUpwardForce, 0.0)) +
+            // Add drag to the y-component
+            vel.y() * -mass,
+            0.0)
+        )
+        // endregion
+
+        physShip.isStatic = anchored
+    }
+
+    private fun getControlData(player: SeatedControllingPlayer): ControlData {
+
+        val currentControlData = ControlData.create(player, helmFacing)
+
+        if (!wasCruisePressed && player.cruise) {
+            // the player pressed the cruise button
+            isCruising = !isCruising
+            showCruiseStatus()
+        } else if (!player.cruise && isCruising &&
+            (player.leftImpulse != 0.0f || player.sprintOn || player.upImpulse != 0.0f || player.forwardImpulse != 0.0f) &&
+            currentControlData != controlData
+        ) {
+            // The player pressed another button
+            isCruising = false
+            showCruiseStatus()
+        }
+
+        return currentControlData
+    }
+
+    private fun applyPlayerControl(control: ControlData, physShip: PhysShip) {
+
+        val ship = ship ?: return
+        val transform = physShip.transform
+        val aabb = ship.worldAABB
+        val center = transform.positionInWorld
+
+        // region Player controlled rotation
+        val moiTensor = physShip.momentOfInertia
+        val omega: Vector3dc = physShip.omega
+
+        val largestDistance = run {
+            var dist = center.distance(aabb.minX(), center.y(), aabb.minZ())
+            dist = max(dist, center.distance(aabb.minX(), center.y(), aabb.maxZ()))
+            dist = max(dist, center.distance(aabb.maxX(), center.y(), aabb.minZ()))
+            dist = max(dist, center.distance(aabb.maxX(), center.y(), aabb.maxZ()))
+
+            dist
+        }.coerceIn(0.5, EurekaConfig.SERVER.maxSizeForTurnSpeedPenalty)
+
+        val maxLinearAcceleration = EurekaConfig.SERVER.turnAcceleration
+        val maxLinearSpeed = EurekaConfig.SERVER.turnSpeed + extraForceAngular
+
+        // acceleration = alpha * r
+        // therefore: maxAlpha = maxAcceleration / r
+        val maxOmegaY = maxLinearSpeed / largestDistance
+        val maxAlphaY = maxLinearAcceleration / largestDistance
+
+        val isBelowMaxTurnSpeed = abs(omega.y()) < maxOmegaY
+
+        val normalizedAlphaYMultiplier =
+            if (isBelowMaxTurnSpeed && control.leftImpulse != 0.0f) control.leftImpulse.toDouble()
+            else -omega.y().coerceIn(-1.0, 1.0)
+
+        val idealAlphaY = normalizedAlphaYMultiplier * maxAlphaY
+
+        physShip.applyInvariantTorque(moiTensor.transform(Vector3d(0.0, idealAlphaY, 0.0)))
+        // endregion
+
+        physShip.applyInvariantTorque(getPlayerControlledBanking(control, physShip, moiTensor, -idealAlphaY))
+
+        physShip.applyInvariantForce(getPlayerForwardVel(control, physShip))
+    }
+
+    private fun getPlayerControlledBanking(control: ControlData, physShip: PhysShip, moiTensor: Matrix3dc, strength: Double): Vector3d {
+        val rotationVector = Vector3d(control.seatInDirection.stepX.toDouble(), control.seatInDirection.stepY.toDouble(), control.seatInDirection.stepZ.toDouble())
+        physShip.transform.shipToWorldRotation.transform(rotationVector)
+        rotationVector.y = 0.0
+        rotationVector.mul(strength * 1.5)
+
+        physShip.transform.shipToWorldRotation.transform(
+            moiTensor.transform(
+                physShip.transform.shipToWorldRotation.transformInverse(rotationVector)
+            )
+        )
+
+        return rotationVector
+    }
+
+    // Player controlled forward and backward thrust
+    private fun getPlayerForwardVel(control: ControlData, physShip: PhysShip): Vector3d {
+
+        val scaledMass = physShip.mass * EurekaConfig.SERVER.speedMassScale
+        val vel: Vector3dc = physShip.velocity
+
+        // region Player controlled forward and backward thrust
+        // PORT(1.21.4): the course follows the wheel block the player sat down at, never the camera.
+        // Turning the camera used to change the thrust direction, which made the hull appear to
+        // drive at an angle whenever the bow and the view disagreed.
+        val helmDir = control.helmFacing?.opposite ?: control.seatInDirection
+        val forwardVector = Vector3d(
+            helmDir.stepX.toDouble(),
+            helmDir.stepY.toDouble(),
+            helmDir.stepZ.toDouble()
+        )
+        physShip.transform.shipToWorldRotation.transform(forwardVector)
+        forwardVector.normalize()
+
+        val s = 1 / smoothingATanMax(
+            EurekaConfig.SERVER.linearMaxMass,
+            physShip.mass * EurekaConfig.SERVER.linearMassScaling + EurekaConfig.SERVER.linearBaseMass
+        )
+
+        oldSpeed = oldSpeed * (1 - s) + control.forwardImpulse.toDouble() * s // from -1 to 1.
+        var speed = oldSpeed * EurekaConfig.SERVER.linearCasualSpeed / 3 // 1 unit -> 3m/s
+
+        if (extraForceLinear != 0.0) {
+            // engine boost
+            val boost = max((extraForceLinear - EurekaConfig.SERVER.enginePowerLinear * EurekaConfig.SERVER.engineBoostOffset) * EurekaConfig.SERVER.engineBoost, 0.0)
+            extraForceLinear += boost + boost * boost * EurekaConfig.SERVER.engineBoostExponentialPower
+            extraForceLinear /= scaledMass
+
+            speed += if (speed < 0) {
+                smoothingATanMax(EurekaConfig.SERVER.maxReverseSpeedFromEngines, extraForceLinear * oldSpeed)
+            } else {
+                smoothingATanMax(EurekaConfig.SERVER.maxSpeedFromEngines, extraForceLinear * oldSpeed)
+            }
+        }
+
+        val fwdUnit = Vector3d(forwardVector)
+        forwardVector.mul(speed)
+
+        val playerUpDirection = physShip.transform.shipToWorldRotation.transform(Vector3d(0.0, 1.0, 0.0))
+        val velOrthogonalToPlayerUp = vel.sub(playerUpDirection.mul(playerUpDirection.dot(vel)), Vector3d())
+
+        // This is the speed that the ship is always allowed to go out, without engines
+        val baseForwardVel = forwardVector.mul(EurekaConfig.SERVER.baseSpeed)
+        val forwardForce = baseForwardVel.sub(velOrthogonalToPlayerUp).mul(scaledMass)
+
+        // Diagnostic (dbg16): which direction the thrust is actually pointed at, versus the ship's
+        // own heading and its current velocity. A mismatch here is what "the hull drives sideways"
+        // looks like: the ship keeps its old heading and slides diagonally.
+        if (System.currentTimeMillis() - vsFwdLogMs > 2000L) {
+            vsFwdLogMs = System.currentTimeMillis()
+            val shipFwd = physShip.transform.shipToWorldRotation.transform(Vector3d(0.0, 0.0, 1.0))
+            LOG.debug(
+                "[Eureka fwd] helm={} seatYaw={} shipFwd=({}, {}, {}) thrust=({}, {}, {}) vel=({}, {}, {})",
+                control.helmFacing, control.seatYaw,
+                shipFwd.x(), shipFwd.y(), shipFwd.z(),
+                fwdUnit.x(), fwdUnit.y(), fwdUnit.z(),
+                vel.x(), vel.y(), vel.z()
+            )
+        }
+
+        return forwardForce
+    }
+
+    // Player controlled elevation
+    private fun getPlayerUpwardVel(control: ControlData, mass: Double): Vector3d {
+        if (control.upImpulse != 0.0f) {
+
+            val balloonForceProvided = balloons * forcePerBalloon
+
+            return Vector3d(0.0, 1.0, 0.0)
+                .mul(control.upImpulse.toDouble())
+                .mul(
+                    if (control.upImpulse < 0.0f) {
+                        EurekaConfig.SERVER.baseImpulseDescendRate
+                    }
+                    else {
+                        EurekaConfig.SERVER.baseImpulseElevationRate +
+                                // Smoothing for how the elevation scales as you approaches the balloonElevationMaxSpeed
+                                smoothing(2.0, EurekaConfig.SERVER.balloonElevationMaxSpeed, balloonForceProvided / mass)
+                    }
+                )
+        }
+        return Vector3d(0.0, 0.0, 0.0)
+    }
+
+    private fun showCruiseStatus() {
+        val cruiseKey = if (isCruising) "hud.vs_eureka.start_cruising" else "hud.vs_eureka.stop_cruising"
+        seatedPlayer?.displayClientMessage(Component.translatable(cruiseKey), true)
+    }
+
+    var powerLinear = 0.0
+    var powerAngular = 0.0
+    var anchors = 0 // Amount of anchors
+        set(v) {
+            field = v; deleteIfEmpty()
+        }
+
+    var anchorsActive = 0 // Anchors that are active
+    var balloons = 0 // Amount of balloons
+        set(v) {
+            field = v; deleteIfEmpty()
+        }
+
+    var helms = 0 // Amount of helms
+        set(v) {
+            field = v; deleteIfEmpty()
+        }
+
+    var floaters = 0 // Amount of floaters * 15
+        set(v) {
+            field = v; deleteIfEmpty()
+        }
+
+    private fun deleteIfEmpty() {
+        if (helms <= 0 && floaters <= 0 && anchors <= 0 && balloons <= 0) {
+            ship?.removeAttachment<EurekaShipControl>()
+        }
+    }
+
+    /**
+     * f(x) = max - smoothing / (x + (smoothing / max))
+     */
+    private fun smoothing(smoothing: Double, max: Double, x: Double): Double = max - smoothing / (x + (smoothing / max))
+
+    /**
+     * g(x) = (tan^(-1)(x * smoothing)) / smoothing
+     */
+    private fun smoothingATan(smoothing: Double, x: Double): Double = atan(x * smoothing) / smoothing
+
+    // limit x to max using ATan
+    private fun smoothingATanMax(max: Double, x: Double): Double = smoothingATan(1 / (max * 0.638), x)
+
+    companion object {
+        private val LOG = org.slf4j.LoggerFactory.getLogger("EurekaControl")
+
+        fun getOrCreate(ship: LoadedServerShip): EurekaShipControl {
+            return ship.getOrPutAttachment { EurekaShipControl() }
+        }
+
+        // Attachments on VS 2.5 only live on LoadedServerShip; every ship that exists in a running
+        // server level is loaded, so narrowing here is safe for the call sites that hand back a
+        // plain ServerShip (e.g. the freshly assembled ship).
+        fun getOrCreate(ship: ServerShip): EurekaShipControl =
+            getOrCreate(ship as LoadedServerShip)
+
+        private const val ALIGN_THRESHOLD = 0.01
+        private const val DISASSEMBLE_THRESHOLD = 0.02
+        private val forcePerBalloon get() = EurekaConfig.SERVER.massPerBalloon * -GRAVITY
+
+        private const val GRAVITY = -10.0
+    }
+
+    override fun onServerTick() {
+        extraForceLinear = powerLinear
+        powerLinear = 0.0
+
+        extraForceAngular = powerAngular
+        powerAngular = 0.0
+
+        consumed = physConsumption * /* should be physics ticks based*/ 0.1f
+        physConsumption = 0.0f
+    }
+}
